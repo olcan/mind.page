@@ -1855,9 +1855,10 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     await resizeViewport(page, 390, 844)
     await scrollAndRecord(page, bBodyPos, 'body')
 
-    // 1e4. Two-finger swipe in Body layout with an open saved item editor (Chromium real multi-touch):
-    // single-finger edge stroke and pair contact on textarea stay refused; two reading-content contacts
-    // traverse Back and Forward by one exact step without blurring, focusing, saving, or losing the draft.
+    // 1e4. Two-finger and single-finger edge swipes in Body layout with an open saved item editor
+    // (Chromium real touch): pair contact on textarea and direct __shellSwipeTraverse stay refused;
+    // single-finger edge strokes and two reading-content contacts traverse Back and Forward by one
+    // exact step without blurring, focusing, saving, or losing the draft.
     if (cdp) {
       expect(await page.evaluate(() => window._scroller_mode), '1e4: Body layout active').toBe('body')
       await page.evaluate(y => window._scroll_to(y), bodyMetrics.headerTop)
@@ -2108,32 +2109,80 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
         expect(await takeHaptics(page), '1e4: textarea contact emits no haptics').toEqual([])
         expect(await readCueCleanup(page), '1e4: textarea contact shows no cue').toEqual(HOLD_CLEAN)
 
-        // Refusal 2: one-finger left-edge swipe on reading prose while item editor is open -> refused
-        const edgeEditSpot = await findEdgeReadingSpot(page, 'left')
+        // Refusal 2: direct emulator command stays blocked while item editor is open (no start target)
         await takeHaptics(page)
-        await waitScrollQuiet(page)
-        await cdpOneFingerSwipe(cdp, edgeEditSpot, [
-          { dx: 30, dy: 0 },
-          { dx: 60, dy: 0 },
-          { dx: 95, dy: 0 },
-        ])
-        await page.waitForTimeout(150)
-        const afterEdgeRefusal = await readEditState()
-        const edgeNavEvents = await page.evaluate(() => (window as unknown as { __e2eEditNavCount?: number }).__e2eEditNavCount ?? -1)
-        expect(edgeNavEvents, '1e4: single-finger edge swipe while editing triggers zero navigate events').toBe(0)
-        expect(afterEdgeRefusal.key, '1e4: single-finger edge swipe stays on Entry B').toBe(bEditKey)
-        expect(afterEdgeRefusal.editing, '1e4: single-finger edge swipe keeps item editing').toBe(true)
-        expect(afterEdgeRefusal.domDraft, '1e4: single-finger edge swipe keeps DOM draft').toBe(expectedDraft)
-        expect(afterEdgeRefusal.modelDraft, '1e4: single-finger edge swipe keeps model draft').toBe(expectedDraft)
-        expect(afterEdgeRefusal.savedText, '1e4: single-finger edge swipe leaves savedText unchanged').toBe(originalSavedText)
-        expect(afterEdgeRefusal.saveSeq, '1e4: single-finger edge swipe triggers no save').toBe(originalSaveSeq)
-        expect(afterEdgeRefusal.activeId, '1e4: single-finger edge swipe keeps focus on item textarea').toBe(`textarea-${editId}`)
-        expect([afterEdgeRefusal.selStart, afterEdgeRefusal.selEnd], '1e4: single-finger edge swipe keeps collapsed caret').toEqual([expectedCaret, expectedCaret])
-        expect(await takeHaptics(page), '1e4: single-finger edge swipe emits no haptics').toEqual([])
-        expect(await readCueCleanup(page), '1e4: single-finger edge swipe shows no cue').toEqual(HOLD_CLEAN)
+        const directRes = await page.evaluate(() =>
+          (window as unknown as { __shellSwipeTraverse?: (dir: number) => boolean }).__shellSwipeTraverse?.(-1),
+        )
+        expect(directRes, '1e4: direct __shellSwipeTraverse(-1) stays blocked while editing').toBe(false)
+        const directNavEvents = await page.evaluate(() => (window as unknown as { __e2eEditNavCount?: number }).__e2eEditNavCount ?? -1)
+        expect(directNavEvents, '1e4: direct __shellSwipeTraverse triggers zero navigate events').toBe(0)
+        const afterDirect = await readEditState()
+        expect(afterDirect.key, '1e4: direct command stays on Entry B').toBe(bEditKey)
+        expect(afterDirect.index, '1e4: direct command index unchanged').toBe(bEditIndex)
+        expect(afterDirect.activeId, '1e4: direct command keeps focus on item textarea').toBe(`textarea-${editId}`)
+        expect([afterDirect.selStart, afterDirect.selEnd], '1e4: direct command keeps collapsed caret').toEqual([expectedCaret, expectedCaret])
+        expect(await takeHaptics(page), '1e4: direct command emits no haptics').toEqual([])
       } finally {
         await page.evaluate(() => (window as unknown as { __e2eEditNavOff?: () => void }).__e2eEditNavOff?.())
       }
+
+      const assertSettledEditStep = async (
+        state: Awaited<ReturnType<typeof readEditState>>,
+        expected: { key: string; index: number; query: string; bodyTop: number },
+        label: string,
+      ) => {
+        expect(state.key, `${label}: landed on exact adjacent key`).toBe(expected.key)
+        expect(state.index, `${label}: stepped to exact index`).toBe(expected.index)
+        expect(state.query, `${label}: restored exact query`).toBe(expected.query)
+        expect(Math.abs(state.bodyTop - expected.bodyTop), `${label}: Body scroll ${state.bodyTop} vs ${expected.bodyTop}`).toBeLessThanOrEqual(2)
+        expect(state.winY, `${label}: window.scrollY stays 0`).toBe(0)
+        expect(state.editing, `${label}: same item by ID still editing`).toBe(true)
+        expect(state.taVisible, `${label}: item textarea still rendered and visible`).toBe(true)
+        expect(state.domDraft, `${label}: draft intact in DOM`).toBe(expectedDraft)
+        expect(state.modelDraft, `${label}: draft intact in item.editorText`).toBe(expectedDraft)
+        expect(state.savedText, `${label}: savedText unchanged`).toBe(originalSavedText)
+        expect(state.itemText, `${label}: item.text unchanged`).toBe(originalSavedText)
+        expect(state.saveSeq, `${label}: no save occurred`).toBe(originalSaveSeq)
+        expect(state.saving, `${label}: no pending save`).toBe(false)
+        expect(state.activeId, `${label}: focus stayed on item textarea without refocusing`).toBe(`textarea-${editId}`)
+        expect([state.selStart, state.selEnd], `${label}: collapsed caret intact without refocusing`).toEqual([expectedCaret, expectedCaret])
+        expect(await takeHaptics(page), `${label}: reveal + commit lights`).toEqual(['light', 'light'])
+      }
+
+      // One-finger left-edge swipe on fresh prose hit -> Back one exact step to Entry A
+      const edgeBackSpot = await findEdgeReadingSpot(page, 'left')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, edgeBackSpot, [
+        { dx: 30, dy: 0 },
+        { dx: 60, dy: 0 },
+        { dx: 95, dy: 0 },
+      ])
+      await waitSettledTraversal(page, '')
+      const afterEdgeBack = await readEditState()
+      await assertSettledEditStep(
+        afterEdgeBack,
+        { key: aEditKey, index: bEditIndex - 1, query: '', bodyTop: aBodyPos },
+        '1e4 edge Back',
+      )
+
+      // One-finger right-edge swipe on fresh prose hit after Entry A layout -> Forward one exact step to Entry B
+      const edgeFwdSpot = await findEdgeReadingSpot(page, 'right')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, edgeFwdSpot, [
+        { dx: -30, dy: 0 },
+        { dx: -60, dy: 0 },
+        { dx: -95, dy: 0 },
+      ])
+      await waitSettledTraversal(page, '#sw_b')
+      const afterEdgeFwd = await readEditState()
+      await assertSettledEditStep(
+        afterEdgeFwd,
+        { key: bEditKey, index: bEditIndex, query: '#sw_b', bodyTop: bEditPos },
+        '1e4 edge Forward',
+      )
 
       const findEditReadingPair = async (label: string): Promise<{ x: number; y1: number; y2: number }> => {
         const spot = await page.evaluate(sel => {
@@ -2166,22 +2215,11 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       ])
       await waitSettledTraversal(page, '')
       const afterBack = await readEditState()
-      expect(afterBack.key, '1e4 Back: landed on exact adjacent Entry A key').toBe(aEditKey)
-      expect(afterBack.index, '1e4 Back: stepped back by exactly 1').toBe(bEditIndex - 1)
-      expect(afterBack.query, '1e4 Back: restored Entry A query').toBe('')
-      expect(Math.abs(afterBack.bodyTop - aBodyPos), `1e4 Back: Body scroll ${afterBack.bodyTop} vs ${aBodyPos}`).toBeLessThanOrEqual(2)
-      expect(afterBack.winY, '1e4 Back: window.scrollY stays 0').toBe(0)
-      expect(afterBack.editing, '1e4 Back: same item by ID still editing').toBe(true)
-      expect(afterBack.taVisible, '1e4 Back: item textarea still rendered and visible').toBe(true)
-      expect(afterBack.domDraft, '1e4 Back: draft intact in DOM').toBe(expectedDraft)
-      expect(afterBack.modelDraft, '1e4 Back: draft intact in item.editorText').toBe(expectedDraft)
-      expect(afterBack.savedText, '1e4 Back: savedText unchanged').toBe(originalSavedText)
-      expect(afterBack.itemText, '1e4 Back: item.text unchanged').toBe(originalSavedText)
-      expect(afterBack.saveSeq, '1e4 Back: no save occurred').toBe(originalSaveSeq)
-      expect(afterBack.saving, '1e4 Back: no pending save').toBe(false)
-      expect(afterBack.activeId, '1e4 Back: focus stayed on item textarea without refocusing').toBe(`textarea-${editId}`)
-      expect([afterBack.selStart, afterBack.selEnd], '1e4 Back: collapsed caret intact without refocusing').toEqual([expectedCaret, expectedCaret])
-      expect(await takeHaptics(page), '1e4 Back: reveal + commit lights').toEqual(['light', 'light'])
+      await assertSettledEditStep(
+        afterBack,
+        { key: aEditKey, index: bEditIndex - 1, query: '', bodyTop: aBodyPos },
+        '1e4 Back',
+      )
 
       // Two verified reading hits on Entry A -> Forward one exact step back to Entry B
       const fwdEditSpot = await findEditReadingPair('1e4 Forward')
@@ -2194,22 +2232,11 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       ])
       await waitSettledTraversal(page, '#sw_b')
       const afterFwd = await readEditState()
-      expect(afterFwd.key, '1e4 Forward: returned to exact Entry B key').toBe(bEditKey)
-      expect(afterFwd.index, '1e4 Forward: stepped forward by exactly 1').toBe(bEditIndex)
-      expect(afterFwd.query, '1e4 Forward: restored Entry B query').toBe('#sw_b')
-      expect(Math.abs(afterFwd.bodyTop - bEditPos), `1e4 Forward: Body scroll ${afterFwd.bodyTop} vs ${bEditPos}`).toBeLessThanOrEqual(2)
-      expect(afterFwd.winY, '1e4 Forward: window.scrollY stays 0').toBe(0)
-      expect(afterFwd.editing, '1e4 Forward: same item by ID still editing').toBe(true)
-      expect(afterFwd.taVisible, '1e4 Forward: item textarea still rendered and visible').toBe(true)
-      expect(afterFwd.domDraft, '1e4 Forward: draft intact in DOM').toBe(expectedDraft)
-      expect(afterFwd.modelDraft, '1e4 Forward: draft intact in item.editorText').toBe(expectedDraft)
-      expect(afterFwd.savedText, '1e4 Forward: savedText unchanged').toBe(originalSavedText)
-      expect(afterFwd.itemText, '1e4 Forward: item.text unchanged').toBe(originalSavedText)
-      expect(afterFwd.saveSeq, '1e4 Forward: no save occurred').toBe(originalSaveSeq)
-      expect(afterFwd.saving, '1e4 Forward: no pending save').toBe(false)
-      expect(afterFwd.activeId, '1e4 Forward: focus stayed on item textarea without refocusing').toBe(`textarea-${editId}`)
-      expect([afterFwd.selStart, afterFwd.selEnd], '1e4 Forward: collapsed caret intact without refocusing').toEqual([expectedCaret, expectedCaret])
-      expect(await takeHaptics(page), '1e4 Forward: reveal + commit lights').toEqual(['light', 'light'])
+      await assertSettledEditStep(
+        afterFwd,
+        { key: bEditKey, index: bEditIndex, query: '#sw_b', bodyTop: bEditPos },
+        '1e4 Forward',
+      )
 
       // Ordinary browser history parity in the same open-editor fixture (goBack / goForward)
       await page.goBack()
@@ -3835,39 +3862,206 @@ async function runTodoerTwoFingerRow(
           await scrollAndRecord(page, aPos2, 'body')
           expect(await readListBins(page), 'body edge early pair: list and bins unchanged').toEqual(baseListBins)
 
-          // 6c-5. Confirmed veto (unsaved draft in #tw_prose editor): no navigation, draft intact, hook not called -> row grabs normally
-          const vetoSpot = (await readTodoerSpot())!
-          expect(vetoSpot.off, 'body edge draft veto: off-list prose spot found').toBeTruthy()
-          await cdpTap(cdp, vetoSpot.off!.x, vetoSpot.off!.y)
-          const proseEd = page.locator(`#textarea-${vetoSpot.off!.proseId}`)
-          await expect(proseEd, 'body edge draft veto: prose editor visible').toBeVisible({ timeout: 10_000 })
+          // 6c-5. Open #tw_prose editor with unsaved draft: quick edge stroke on cooperating row navigates Back
+          // with zero grab/clicks and draft intact, then off-band plain row drag grabs normally while still editing
+          const editSpot = (await readTodoerSpot())!
+          expect(editSpot.off, 'body edge open-editor: off-list prose spot found').toBeTruthy()
+          const editProseId = editSpot.off!.proseId
+          const readProseEditState = () =>
+            page.evaluate(id => {
+              const strip = (s: string) => s.replace(/\u200b/g, '')
+              const list = window.__items as unknown as Array<{
+                id: string
+                editing?: boolean
+                text?: string
+                savedText?: string
+                editorText?: string
+                saving?: boolean
+                saveTask?: unknown
+                unackedWrites?: unknown[]
+                saveSeq?: number
+              }>
+              const item = list.find(it => it.id === id) ?? null
+              const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement | null
+              return {
+                found: !!item,
+                editing: !!item?.editing,
+                domDraft: ta ? strip(ta.value) : null,
+                modelDraft: typeof item?.editorText === 'string' ? strip(item.editorText) : null,
+                itemText: item?.text ?? null,
+                savedText: item?.savedText ?? null,
+                saveSeq: item ? (item.saveSeq ?? 0) : -1,
+                saving: !!item?.saving || !!item?.saveTask || !!item?.unackedWrites?.length,
+                activeId: document.activeElement?.id ?? null,
+                selStart: ta ? ta.selectionStart : -1,
+                selEnd: ta ? ta.selectionEnd : -1,
+                bodyTop: document.body.scrollTop,
+              }
+            }, editProseId)
+
+          const proseBeforeOpen = await readProseEditState()
+          expect(proseBeforeOpen.found, 'body edge open-editor: #tw_prose item found by ID').toBe(true)
+          expect(proseBeforeOpen.editing, 'body edge open-editor: #tw_prose closed before opening').toBe(false)
+          expect(proseBeforeOpen.saving, 'body edge open-editor: #tw_prose not saving before opening').toBe(false)
+          const proseOriginalSavedText = proseBeforeOpen.savedText!
+          const proseOriginalSaveSeq = proseBeforeOpen.saveSeq
+
+          await cdpTap(cdp, editSpot.off!.x, editSpot.off!.y)
+          const proseEd = page.locator(`#textarea-${editProseId}`)
+          await expect(proseEd, 'body edge open-editor: prose editor visible').toBeVisible({ timeout: 10_000 })
+          await expect(proseEd, 'body edge open-editor: prose editor focused').toBeFocused({ timeout: 10_000 })
           await proseEd.fill((await proseEd.inputValue()) + ' unsaved_draft')
           await scrollAndRecord(page, aPos2, 'body')
-          const vetoRows = (await readEdgeRows(page))!
-          expect(vetoRows.leftPlain, 'body edge draft veto: left plain edge point visible').toBeTruthy()
+          await waitScrollQuiet(page)
+
+          // Recheck departure key, adjacent Back key/query, row hit, and unsaved draft after opening and settling
+          const editNav = await page.evaluate(() => {
+            const nav = (window as unknown as {
+              navigation?: { currentEntry?: { index?: number; key?: string }; entries?: () => { key?: string }[] }
+            }).navigation
+            const idx = nav?.currentEntry?.index ?? -1
+            const entries = nav?.entries?.() ?? []
+            const w = window as unknown as { _history?: { editorText?: string }[]; _history_index: number }
+            return {
+              key: nav?.currentEntry?.key ?? null,
+              index: idx,
+              prevKey: idx > 0 ? (entries[idx - 1]?.key ?? null) : null,
+              prevQuery: w._history?.[w._history_index - 1]?.editorText ?? null,
+              curQuery: w._history?.[w._history_index]?.editorText ?? null,
+            }
+          })
+          expect(editNav.key, 'body edge open-editor: departure key present after opening').toBeTruthy()
+          expect(editNav.prevKey, 'body edge open-editor: adjacent Back key present after opening').toBeTruthy()
+          expect(editNav.prevKey, 'body edge open-editor: departure and Back keys distinct').not.toBe(editNav.key)
+          expect(editNav.curQuery, 'body edge open-editor: departure query is empty').toBe('')
+          expect(editNav.prevQuery, 'body edge open-editor: adjacent Back query is #tw_prose').toBe('#tw_prose')
+
+          const settledProse = await readProseEditState()
+          expect(settledProse.editing, 'body edge open-editor: #tw_prose editing after settle').toBe(true)
+          expect(settledProse.domDraft, 'body edge open-editor: draft present in DOM').toContain('unsaved_draft')
+          expect(settledProse.modelDraft, 'body edge open-editor: draft present in model').toBe(settledProse.domDraft)
+          expect(settledProse.itemText, 'body edge open-editor: item.text unchanged after typing').toBe(proseOriginalSavedText)
+          expect(settledProse.savedText, 'body edge open-editor: savedText unchanged after typing').toBe(proseOriginalSavedText)
+          expect(settledProse.saveSeq, 'body edge open-editor: no save triggered by typing').toBe(proseOriginalSaveSeq)
+          expect(settledProse.saving, 'body edge open-editor: no pending save after typing').toBe(false)
+          expect(settledProse.activeId, 'body edge open-editor: prose textarea focused after settle').toBe(`textarea-${editProseId}`)
+          expect(settledProse.selStart, 'body edge open-editor: collapsed caret after settle').toBe(settledProse.selEnd)
+          const expectedProseDraft = settledProse.domDraft!
+          const expectedProseCaret = settledProse.selStart
+
+          const editEdgeRows = (await readEdgeRows(page))!
+          expect(editEdgeRows.hasHook, 'body edge open-editor: list exposes _todoer_yield_edge').toBe(true)
+          expect(editEdgeRows.leftPlain, 'body edge open-editor: left plain edge point visible after opening').toBeTruthy()
+          const editBaseListBins = await readListBins(page)
+          expect(editBaseListBins, 'body edge open-editor: list order and bins intact after opening').toEqual(baseListBins)
+
+          // Quick left-edge stroke (6c-1) while editing -> Back to adjacent key, zero choose/start/drag/clicks, cue shown
+          await waitScrollQuiet(page)
+          await startEdgeProbe(page)
+          await cdpOneFingerSwipe(cdp, editEdgeRows.leftPlain!, [
+            { dx: 30, dy: 0 },
+            { dx: 60, dy: 0 },
+            { dx: 95, dy: 0 },
+          ])
+          await waitExactNav(editNav.prevKey!, editNav.prevQuery!, `body edge open-editor left plain row (hasHook=${editEdgeRows.hasHook})`)
+          const edgeEditProbe = await finishEdgeProbe(page)
+          expect(edgeEditProbe.deliveredX!, 'body edge open-editor: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+          expect(edgeEditProbe.deliveredInRow, 'body edge open-editor: delivered inside row').toBe(true)
+          expect(edgeEditProbe.deliveredInMark, 'body edge open-editor: plain row target not inside mark').toBe(false)
+          expect(
+            {
+              choose: edgeEditProbe.choose,
+              start: edgeEditProbe.start,
+              draggingSeen: edgeEditProbe.draggingSeen,
+              tagClicks: edgeEditProbe.tagClicks,
+              rowClicks: edgeEditProbe.rowClicks,
+              cueShown: edgeEditProbe.cueShown,
+            },
+            'body edge open-editor: zero choose/start/drag/clicks and cue shown',
+          ).toEqual({ choose: 0, start: 0, draggingSeen: false, tagClicks: 0, rowClicks: 0, cueShown: true })
+          expect(await dragClean(), 'body edge open-editor: drag clean with editing=true after Back').toEqual({
+            ...cleanExpected,
+            editing: true,
+          })
+
+          const afterEdgeBackProse = await readProseEditState()
+          expect(afterEdgeBackProse.editing, 'body edge open-editor Back: same item by ID still editing').toBe(true)
+          expect(afterEdgeBackProse.domDraft, 'body edge open-editor Back: DOM draft intact').toBe(expectedProseDraft)
+          expect(afterEdgeBackProse.modelDraft, 'body edge open-editor Back: model draft intact').toBe(expectedProseDraft)
+          expect(afterEdgeBackProse.itemText, 'body edge open-editor Back: item.text unchanged').toBe(proseOriginalSavedText)
+          expect(afterEdgeBackProse.savedText, 'body edge open-editor Back: savedText unchanged').toBe(proseOriginalSavedText)
+          expect(afterEdgeBackProse.saveSeq, 'body edge open-editor Back: zero saves').toBe(proseOriginalSaveSeq)
+          expect(afterEdgeBackProse.saving, 'body edge open-editor Back: no pending save').toBe(false)
+          expect(afterEdgeBackProse.activeId, 'body edge open-editor Back: focus stayed on prose textarea').toBe(`textarea-${editProseId}`)
+          expect([afterEdgeBackProse.selStart, afterEdgeBackProse.selEnd], 'body edge open-editor Back: collapsed caret intact').toEqual([
+            expectedProseCaret,
+            expectedProseCaret,
+          ])
+
+          // Return to departure key and verify order, bins, and intact editing state
+          await page.goForward()
+          await waitExactNav(editNav.key!, '', 'body edge open-editor return to departure key')
+          await scrollAndRecord(page, aPos2, 'body')
+          expect(await readListBins(page), 'body edge open-editor: list order and bins unchanged after return').toEqual(editBaseListBins)
+          expect(await dragClean(), 'body edge open-editor: drag clean with editing=true after return').toEqual({
+            ...cleanExpected,
+            editing: true,
+          })
+
+          // While still editing, reuse old drag sequence on verified off-band plain row content (24 < x < width - 24)
+          const offBandPt = await page.evaluate(
+            ({ band, sel, marker }) => {
+              const width = window.visualViewport?.width ?? window.innerWidth
+              const w = document.querySelector<HTMLElement>('.todoer-widget')
+              if (!w) return null
+              const rows = Array.from(w.querySelectorAll<HTMLElement>('.list > .list-item-container[data-id] > .list-item'))
+              const ordered = [
+                ...rows.filter(el => (el.textContent ?? '').includes(marker)),
+                ...rows.filter(el => !(el.textContent ?? '').includes(marker)),
+              ]
+              const minX = Math.max(band + 16, 40)
+              const maxX = Math.min(Math.floor(width / 2) - 40, Math.floor(width - band - 100))
+              for (const item of ordered) {
+                const r = item.getBoundingClientRect()
+                if (r.bottom <= 40 || r.top >= window.innerHeight - 20) continue
+                const y = Math.round(r.top + Math.min(12, r.height / 2))
+                for (let x = Math.max(minX, Math.ceil(r.left + 8)); x <= Math.min(maxX, Math.floor(r.right - 8)); x += 12) {
+                  if (x <= band || x >= width - band) continue
+                  const hit = document.elementFromPoint(x, y)
+                  if (hit && item.contains(hit) && !hit.closest(sel)) return { x, y, width }
+                }
+              }
+              return null
+            },
+            { band: SWIPE.edgeBand, sel: REAL_CONTROL_SELECTOR, marker: leftPlainMarker },
+          )
+          expect(offBandPt, 'body edge open-editor off-band drag: verified plain row point found').toBeTruthy()
+          expect(offBandPt!.x, 'body edge open-editor off-band drag: planned x > 24').toBeGreaterThan(SWIPE.edgeBand)
+          expect(offBandPt!.x, 'body edge open-editor off-band drag: planned x < width - 24').toBeLessThan(offBandPt!.width - SWIPE.edgeBand)
+
           await waitScrollQuiet(page)
           await startEdgeProbe(page)
           await cdp.send('Input.dispatchTouchEvent', {
             type: 'touchStart',
-            touchPoints: [{ x: vetoRows.leftPlain!.x, y: vetoRows.leftPlain!.y, id: 1 }],
+            touchPoints: [{ x: offBandPt!.x, y: offBandPt!.y, id: 1 }],
           })
           await cdp.send('Input.dispatchTouchEvent', {
             type: 'touchMove',
-            touchPoints: [{ x: vetoRows.leftPlain!.x + 14, y: vetoRows.leftPlain!.y, id: 1 }],
+            touchPoints: [{ x: offBandPt!.x + 14, y: offBandPt!.y, id: 1 }],
           })
           await cdp.send('Input.dispatchTouchEvent', {
             type: 'touchMove',
-            touchPoints: [{ x: vetoRows.leftPlain!.x + 24, y: vetoRows.leftPlain!.y, id: 1 }],
+            touchPoints: [{ x: offBandPt!.x + 24, y: offBandPt!.y, id: 1 }],
           })
           await expect
             .poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), {
-              message: 'body edge draft veto: unyielded row starts drag',
+              message: 'body edge open-editor off-band drag: row starts drag',
               timeout: 5_000,
             })
             .toBe(true)
           await cdp.send('Input.dispatchTouchEvent', {
             type: 'touchMove',
-            touchPoints: [{ x: vetoRows.leftPlain!.x + 85, y: vetoRows.leftPlain!.y, id: 1 }],
+            touchPoints: [{ x: offBandPt!.x + 85, y: offBandPt!.y, id: 1 }],
           })
           await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
           await expect
@@ -3875,25 +4069,51 @@ async function runTodoerTwoFingerRow(
               timeout: 5_000,
             })
             .toBe(false)
-          const vetoProbe = await finishEdgeProbe(page)
-          expect(vetoProbe.deliveredX!, 'body edge draft veto: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
-          expect(vetoProbe.deliveredInRow, 'body edge draft veto: delivered inside row').toBe(true)
-          expect(vetoProbe.choose, 'body edge draft veto: row chosen').toBeGreaterThanOrEqual(1)
-          expect(vetoProbe.start, 'body edge draft veto: drag started').toBeGreaterThanOrEqual(1)
-          expect(vetoProbe.draggingSeen, 'body edge draft veto: widget entered dragging').toBe(true)
-          expect(vetoProbe.cueShown, 'body edge draft veto: no swipe cue shown').toBe(false)
-          expect(await readNavKeys(), 'body edge draft veto: stayed on Entry A').toMatchObject({ key: baseNav.key })
-          expect(await mindbox(page).inputValue(), 'body edge draft veto: query unchanged').toBe('')
-          expect(await proseEd.inputValue(), 'body edge draft veto: unsaved draft retained').toContain('unsaved_draft')
-          expect(await readListBins(page), 'body edge draft veto: list and bins unchanged').toEqual(baseListBins)
-          await proseEd.focus()
+          const offBandProbe = await finishEdgeProbe(page)
+          expect(offBandProbe.deliveredX!, 'body edge open-editor off-band drag: delivered x > 24').toBeGreaterThan(SWIPE.edgeBand)
+          expect(offBandProbe.deliveredX!, 'body edge open-editor off-band drag: delivered x < width - 24').toBeLessThan(
+            offBandPt!.width - SWIPE.edgeBand,
+          )
+          expect(offBandProbe.deliveredInRow, 'body edge open-editor off-band drag: delivered inside row').toBe(true)
+          expect(offBandProbe.deliveredInMark, 'body edge open-editor off-band drag: plain row target not inside mark').toBe(false)
+          expect(offBandProbe.choose, 'body edge open-editor off-band drag: row chosen').toBeGreaterThanOrEqual(1)
+          expect(offBandProbe.start, 'body edge open-editor off-band drag: drag started').toBeGreaterThanOrEqual(1)
+          expect(offBandProbe.draggingSeen, 'body edge open-editor off-band drag: widget entered dragging').toBe(true)
+          expect(offBandProbe.cueShown, 'body edge open-editor off-band drag: no swipe cue shown').toBe(false)
+          expect(await readNavKeys(), 'body edge open-editor off-band drag: stayed on departure key').toMatchObject({ key: editNav.key })
+          expect(await mindbox(page).inputValue(), 'body edge open-editor off-band drag: query unchanged').toBe('')
+          expect(await readListBins(page), 'body edge open-editor off-band drag: list and bins unchanged').toEqual(editBaseListBins)
+          expect(await dragClean(), 'body edge open-editor off-band drag: drag clean with editing=true before Discard').toEqual({
+            ...cleanExpected,
+            editing: true,
+          })
+
+          // Check saves and intact draft BEFORE Discard cleanup (Discard can save a timestamp)
+          const beforeDiscardProse = await readProseEditState()
+          expect(beforeDiscardProse.editing, 'body edge open-editor before Discard: same item by ID still editing').toBe(true)
+          expect(beforeDiscardProse.domDraft, 'body edge open-editor before Discard: DOM draft unchanged').toBe(expectedProseDraft)
+          expect(beforeDiscardProse.modelDraft, 'body edge open-editor before Discard: model draft unchanged').toBe(expectedProseDraft)
+          expect(beforeDiscardProse.itemText, 'body edge open-editor before Discard: item.text unchanged').toBe(proseOriginalSavedText)
+          expect(beforeDiscardProse.savedText, 'body edge open-editor before Discard: savedText unchanged').toBe(proseOriginalSavedText)
+          expect(beforeDiscardProse.saveSeq, 'body edge open-editor before Discard: zero saves before cleanup').toBe(proseOriginalSaveSeq)
+          expect(beforeDiscardProse.saving, 'body edge open-editor before Discard: no pending save before cleanup').toBe(false)
+
+          await page.evaluate(id => (document.getElementById(`textarea-${id}`) as HTMLTextAreaElement | null)?.focus(), editProseId)
+          await expect(proseEd, 'body edge open-editor cleanup: prose editor focused before Escape').toBeFocused({ timeout: 5_000 })
           await page.keyboard.press('Escape')
-          if (await page.locator('.background.visible .modal .button.confirm').isVisible({ timeout: 1_500 }).catch(() => false)) {
-            await page.locator('.background.visible .modal .button.confirm').click()
-          }
-          await expect(proseEd, 'body edge draft veto: editor closed cleanly').toBeHidden({ timeout: 10_000 })
+          await expect(
+            page.locator('.background.visible .modal .button.confirm'),
+            'body edge open-editor cleanup: discard confirm dialog visible',
+          ).toBeVisible({ timeout: 5_000 })
+          await page.locator('.background.visible .modal .button.confirm').click()
+          await expect(proseEd, 'body edge open-editor cleanup: editor closed cleanly').toBeHidden({ timeout: 10_000 })
+          await waitAllSaved(page)
+          const afterDiscardProse = await readProseEditState()
+          expect(afterDiscardProse.editing, 'body edge open-editor cleanup: item no longer editing').toBe(false)
+          expect(afterDiscardProse.itemText, 'body edge open-editor cleanup: item.text unchanged after discard').toBe(proseOriginalSavedText)
+          expect(afterDiscardProse.savedText, 'body edge open-editor cleanup: savedText unchanged after discard').toBe(proseOriginalSavedText)
           await scrollAndRecord(page, aPos2, 'body')
-          expect(await dragClean(), 'body edge draft veto: clean after discard').toEqual(cleanExpected)
+          expect(await dragClean(), 'body edge open-editor cleanup: clean after discard').toEqual(cleanExpected)
 
           // 6c-6. Long hold (>= 250 ms) inside left edge band still starts delayed drag and vetoes swipe
           const holdRows = (await readEdgeRows(page))!

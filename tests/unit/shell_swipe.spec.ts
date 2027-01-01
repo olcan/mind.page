@@ -1391,9 +1391,7 @@ function makeDiagEnv(opts: {
     resetEntriesCalls: () => { entriesCalls = 0 },
     getRouteRefusalCalls: () => routeRefusalCalls,
     resetRouteRefusalCalls: () => { routeRefusalCalls = 0 },
-    setRouteRefusal: (fn: ((kind?: SwipeKind) => RouteSwipeRefusal | null) | null) => { routeRefusalFn = fn },
     getRouteRefusalKinds: () => [...routeRefusalKinds],
-    resetRouteRefusalKinds: () => { routeRefusalKinds.length = 0 },
     getTokenReads: () => tokenReads,
     resetTokenReads: () => { tokenReads = 0 },
     getNowCalls: () => nowCalls,
@@ -7465,7 +7463,7 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
     type RouteState = { editing: boolean; composing: boolean; mindboxDraft: boolean }
     const makeModelRoute = (state: RouteState) => (kind?: SwipeKind): RouteSwipeRefusal | null => {
       if (state.composing) return 'route_draft'
-      if (kind !== 'pair' && state.editing) return 'route_draft'
+      if (!kind && state.editing) return 'route_draft'
       if (state.mindboxDraft) return 'route_draft'
       return null
     }
@@ -7596,17 +7594,19 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
         traversed: ['k0'],
       },
       {
-        name: 'open item editor blocks edge single silently at admission',
+        name: 'open item editor admits edge single Back and Forward',
         initial: { editing: true },
         run: async p => {
-          const s = startEdgeCue(p, 10, 1)
-          moveEdgeCue(p, s, 35)
-          await endEdgeCue(p, s, 80)
-          expect(p.reveals, 'blocked single reveals no cue').toBe(0)
+          const s1 = startEdgeCue(p, 10, 1)
+          moveEdgeCue(p, s1, 35)
+          await endEdgeCue(p, s1, 80)
+          const s2 = startEdgeCue(p, 380, 2)
+          moveEdgeCue(p, s2, -35)
+          await endEdgeCue(p, s2, -80)
+          expect(p.reveals, 'admitted singles reveal cue').toBe(2)
         },
-        kinds: ['single'],
-        traversed: [],
-        cancelText: null,
+        kinds: ['single', 'single', 'single', 'single'],
+        traversed: ['k0', 'k2'],
       },
       {
         name: 'open item editor admits split 2/1 pair start and end',
@@ -7635,7 +7635,7 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
         traversed: ['k0', 'k2'],
       },
       {
-        name: 'open item editor blocks edge first finger as single, then early second finger promotes to pair and traverses',
+        name: 'open item editor admits edge first finger as single, then early second finger promotes to pair and traverses',
         initial: { editing: true },
         run: async p => {
           const a0 = p.e.mkTouch(1, 10, 200, p.e.elA)
@@ -7655,7 +7655,7 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
         traversed: ['k0'],
       },
       {
-        name: 'late veto: item editor opens during admitted edge single -> dispatch passes single and cancels with not ready',
+        name: 'item editor opening alone during admitted edge single does not veto at release',
         run: async (p, state) => {
           const s = startEdgeCue(p, 10, 1)
           moveEdgeCue(p, s, 35)
@@ -7663,9 +7663,8 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
           await endEdgeCue(p, s, 80)
         },
         kinds: ['single', 'single'],
-        traversed: [],
-        cancelText: 'not ready',
-        lastLine: 'route_draft',
+        traversed: ['k0'],
+        cancelText: null,
       },
       {
         name: 'promoted pair ignores late item editor opening before lift because detached kind is pair',
@@ -7730,6 +7729,49 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
         cancelText: 'not ready',
         lastLine: 'reset_comp',
       },
+      {
+        name: 'late veto: item.composing during edge single with open editor vetoes at dispatch with not ready',
+        initial: { editing: true },
+        run: async (p, state) => {
+          const s = startEdgeCue(p, 10, 1)
+          moveEdgeCue(p, s, 35)
+          state.composing = true
+          await endEdgeCue(p, s, 80)
+        },
+        kinds: ['single', 'single'],
+        traversed: [],
+        cancelText: 'not ready',
+        lastLine: 'route_draft',
+      },
+      {
+        name: 'late veto: MindBox draft during edge single with open editor vetoes at dispatch with not ready',
+        initial: { editing: true },
+        run: async (p, state) => {
+          const s = startEdgeCue(p, 10, 1)
+          moveEdgeCue(p, s, 35)
+          state.mindboxDraft = true
+          await endEdgeCue(p, s, 80)
+        },
+        kinds: ['single', 'single'],
+        traversed: [],
+        cancelText: 'not ready',
+        lastLine: 'route_draft',
+      },
+      {
+        name: 'late veto: compositionstart event during edge single with open editor cancels immediately with not ready',
+        initial: { editing: true },
+        run: async p => {
+          const s = startEdgeCue(p, 10, 1)
+          moveEdgeCue(p, s, 35)
+          p.e.win.emit('compositionstart')
+          await endEdgeCue(p, s, 80)
+          p.e.win.emit('compositionend')
+        },
+        kinds: ['single'],
+        traversed: [],
+        cancelText: 'not ready',
+        lastLine: 'reset_comp',
+      },
     ]
 
     for (const row of kindRows) {
@@ -7790,10 +7832,61 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
       await p.end(80)
       expect(p.e.traversed, 'focused item textarea selection at dispatch blocked').toEqual(['k0'])
       expect(p.cancels.at(-1)?.text, 'selection at dispatch cancels with not ready').toBe('not ready')
+
+      itemTextarea.selectionStart = 4
+      itemTextarea.selectionEnd = 4
+      const sBack = startEdgeCue(p, 10, 7)
+      moveEdgeCue(p, sBack, 35)
+      await endEdgeCue(p, sBack, 80)
+      const sFwd = startEdgeCue(p, 380, 8)
+      moveEdgeCue(p, sFwd, -35)
+      await endEdgeCue(p, sFwd, -80)
+      expect(p.e.traversed, 'focused item textarea with collapsed caret traverses on edge single').toEqual(['k0', 'k0', 'k2'])
+      expect(blurCalls, 'edge single never blurs focused item textarea').toBe(0)
+
+      itemTextarea.selectionStart = 1
+      itemTextarea.selectionEnd = 4
+      const revealsBeforeDown = p.reveals
+      const cancelsBeforeDown = p.cancels.length
+      const sBlockedDown = startEdgeCue(p, 10, 9)
+      moveEdgeCue(p, sBlockedDown, 35)
+      await endEdgeCue(p, sBlockedDown, 80)
+      expect(p.e.traversed, 'focused item textarea range blocks edge single at admission').toEqual(['k0', 'k0', 'k2'])
+      expect(p.reveals, 'admission selection refusal reveals no cue').toBe(revealsBeforeDown)
+      expect(p.cancels.length, 'admission selection refusal stays silent').toBe(cancelsBeforeDown)
+
+      itemTextarea.selectionStart = 4
+      itemTextarea.selectionEnd = 4
+      const cancelsBeforeDisp = p.cancels.length
+      const sBlockedDisp = startEdgeCue(p, 10, 10)
+      moveEdgeCue(p, sBlockedDisp, 35)
+      itemTextarea.selectionStart = 0
+      itemTextarea.selectionEnd = 3
+      await endEdgeCue(p, sBlockedDisp, 80)
+      expect(p.e.traversed, 'focused item textarea range at dispatch blocks edge single').toEqual(['k0', 'k0', 'k2'])
+      expect(p.cancels.length, 'edge single selection at dispatch emits cancel').toBe(cancelsBeforeDisp + 1)
+      expect(p.cancels.at(-1)?.text, 'edge single selection at dispatch cancels with not ready').toBe('not ready')
+
+      itemTextarea.selectionStart = 4
+      itemTextarea.selectionEnd = 4
+      const cancelsBeforeLatch = p.cancels.length
+      const sLatched = startEdgeCue(p, 10, 11)
+      moveEdgeCue(p, sLatched, 35)
+      itemTextarea.selectionStart = 0
+      itemTextarea.selectionEnd = 3
+      p.e.doc.emit('selectionchange')
+      itemTextarea.selectionStart = 4
+      itemTextarea.selectionEnd = 4
+      await endEdgeCue(p, sLatched, 80)
+      expect(p.e.traversed, 'collapsed selectionchange latch blocks edge single at dispatch').toEqual(['k0', 'k0', 'k2'])
+      expect(p.cancels.length, 'latched selection emits cancel on edge single').toBe(cancelsBeforeLatch + 1)
+      expect(p.cancels.at(-1)?.text, 'latched selection cancels edge single with not ready').toBe('not ready')
+      expect(p.e.lines.at(-1), 'latched selection records sel reason').toBe('sel')
+      expect(blurCalls, 'all focused item textarea checks keep zero blur calls').toBe(0)
       p.e.ctrl.destroy()
     }
 
-    // 3. Todoer cooperating row with open item editor: single stays blocked with zero hook calls, early pair traverses with zero hook calls, and textarea/.editor contact refuses
+    // 3. Todoer cooperating row with open item editor: edge singles call hook once per stroke, eligible edge lead promoted to pair calls hook once with no second call, direct pairs make zero hook calls, and bad targets refuse both pair and single
     {
       let editing = true
       let composing = false
@@ -7802,7 +7895,7 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
         watch: true,
         getRouteRefusal: kind => {
           routeKinds.push(kind)
-          return composing || (kind !== 'pair' && editing) ? 'route_draft' : null
+          return composing || (!kind && editing) ? 'route_draft' : null
         },
       })
       let hookCalls = 0
@@ -7815,24 +7908,72 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
       const editMenu = e.makeEl({ tag: 'div', classes: ['edit-menu'] })
       const prose = e.makeEl({ tag: 'p' })
 
-      // Single left-edge stroke on cooperating Todoer row while item editor is open -> 0 hook calls, 0 traversals
+      // Single left-edge and right-edge strokes on cooperating Todoer row while item editor is open -> 1 hook call each, Back and Forward traverse
       e.edgeSwipe(coop.span, 'left')
       await e.flush()
-      expect(hookCalls, 'open editor blocks single before _todoer_yield_edge').toBe(0)
-      expect(routeKinds, 'single check saw single kind').toEqual(['single'])
-      expect(e.traversed, 'single did not traverse with open editor').toEqual([])
+      expect(hookCalls, 'open editor admits single Back and calls _todoer_yield_edge once').toBe(1)
+      expect(routeKinds, 'single Back saw single at admission and dispatch').toEqual(['single', 'single'])
+      expect(e.traversed, 'single Back traverses with open editor').toEqual(['k0'])
 
-      // Early second finger promotes to pair -> 0 hook calls, 1 Back traversal
       routeKinds.length = 0
+      e.edgeSwipe(coop.span, 'right')
+      await e.flush()
+      expect(hookCalls, 'open editor admits single Forward and calls _todoer_yield_edge once more').toBe(2)
+      expect(routeKinds, 'single Forward saw single at admission and dispatch').toEqual(['single', 'single'])
+      expect(e.traversed, 'single Forward traverses with open editor').toEqual(['k0', 'k2'])
+
+      // Composing while editing still blocks single before _todoer_yield_edge -> 0 additional hook calls
+      composing = true
+      routeKinds.length = 0
+      e.edgeSwipe(coop.span, 'left')
+      await e.flush()
+      expect(hookCalls, 'composing blocks single before _todoer_yield_edge').toBe(2)
+      expect(routeKinds, 'composing refusal saw single once at admission').toEqual(['single'])
+      expect(e.traversed, 'composing single did not traverse').toEqual(['k0', 'k2'])
+      composing = false
+
+      // Eligible edge lead promoted to pair -> 1 hook call at the edge lead, no second call on promotion or dispatch
+      routeKinds.length = 0
+      const hooksBeforePromo = hookCalls
       e.edgeStaggeredPair(coop.span, prose)
       await e.flush()
-      expect(hookCalls, 'promoted pair on cooperating row makes 0 hook calls').toBe(0)
+      expect(hookCalls - hooksBeforePromo, 'eligible edge lead promoted to pair calls _todoer_yield_edge once with no second call').toBe(1)
       expect(routeKinds, 'promoted pair saw single then pair then pair').toEqual(['single', 'pair', 'pair'])
-      expect(e.traversed, 'promoted pair traverses Back with open editor').toEqual(['k0'])
+      expect(e.traversed, 'promoted pair traverses Back with open editor').toEqual(['k0', 'k2', 'k0'])
 
-      // Pair with either contact on textarea, .editor, or .edit-menu stays refused
+      // Direct pairs on cooperating row (edge band or central) call _todoer_yield_edge 0 times
+      for (const x0 of [10, 120]) {
+        routeKinds.length = 0
+        const hooksBeforePair = hookCalls
+        const travBeforePair = e.traversed.length
+        const a0 = e.mkTouch(1, x0, 200, coop.span)
+        const b0 = e.mkTouch(2, x0, 260, prose)
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+        e.advance(40)
+        const a1 = e.mkTouch(1, x0 + 85, 200, coop.span)
+        const b1 = e.mkTouch(2, x0 + 85, 260, prose)
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+        e.advance(20)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+        await e.flush()
+        expect(hookCalls - hooksBeforePair, `direct pair at x=${x0} calls _todoer_yield_edge 0 times`).toBe(0)
+        expect(routeKinds, `direct pair at x=${x0} saw pair at admission and dispatch`).toEqual(['pair', 'pair'])
+        expect(e.traversed.slice(travBeforePair), `direct pair at x=${x0} traverses Back`).toEqual(['k0'])
+      }
+
+      // Direct command stays blocked while editing with 0 hook calls
+      routeKinds.length = 0
+      const hooksBeforeDirect = hookCalls
+      const travBeforeDirect = e.traversed.length
+      expect(e.ctrl.traverse(-1), 'direct traverse blocked with open editor').toBe(false)
+      expect(routeKinds, 'direct traverse passes undefined kind').toEqual([undefined])
+      expect(hookCalls - hooksBeforeDirect, 'direct traverse calls _todoer_yield_edge 0 times').toBe(0)
+      expect(e.traversed.length, 'direct traverse did not navigate').toBe(travBeforeDirect)
+
+      // Pair and single with contact on textarea, .editor, or .edit-menu stay refused with 0 hook calls
       for (const badTarget of [editorTextarea, editorBox, editMenu]) {
-        const before = e.traversed.length
+        const beforePair = e.traversed.length
+        const hooksBeforeBadPair = hookCalls
         const a0 = e.mkTouch(1, 120, 200, prose)
         const b0 = e.mkTouch(2, 120, 260, badTarget)
         e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
@@ -7843,18 +7984,32 @@ test('route refusal kind: passes pair, single, and undefined through admission, 
         e.advance(20)
         e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
         await e.flush()
-        expect(e.traversed.length, 'editor/textarea/edit-menu contact refuses pair').toBe(before)
+        expect(e.traversed.length, 'editor/textarea/edit-menu contact refuses pair').toBe(beforePair)
+        expect(hookCalls - hooksBeforeBadPair, 'bad-target pair makes 0 hook calls').toBe(0)
+
+        for (const side of ['left', 'right'] as const) {
+          routeKinds.length = 0
+          const beforeSingle = e.traversed.length
+          const hooksBeforeBadSingle = hookCalls
+          e.edgeSwipe(badTarget, side)
+          await e.flush()
+          expect(e.traversed.length, `editor/textarea/edit-menu contact refuses ${side} single`).toBe(beforeSingle)
+          expect(routeKinds, `bad-target ${side} single rejected before route check`).toEqual([])
+          expect(hookCalls - hooksBeforeBadSingle, `bad-target ${side} single makes 0 hook calls`).toBe(0)
+        }
       }
 
       // Positive control: once editing is false, left-edge stroke on cooperating row calls hook once and traverses
       editing = false
       composing = false
       routeKinds.length = 0
+      const hooksBeforeIdle = hookCalls
+      const travBeforeIdle = e.traversed.length
       e.edgeSwipe(coop.span, 'left')
       await e.flush()
-      expect(hookCalls, 'idle single on cooperating row calls _todoer_yield_edge once').toBe(1)
+      expect(hookCalls - hooksBeforeIdle, 'idle single on cooperating row calls _todoer_yield_edge once').toBe(1)
       expect(routeKinds, 'idle single saw single at start and dispatch').toEqual(['single', 'single'])
-      expect(e.traversed, 'idle single traverses Back').toEqual(['k0', 'k0'])
+      expect(e.traversed.slice(travBeforeIdle), 'idle single traverses Back').toEqual(['k0'])
       e.ctrl.destroy()
     }
   })

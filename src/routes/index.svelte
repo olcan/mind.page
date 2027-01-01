@@ -8738,7 +8738,7 @@
           !firestore_shutdown_prompted && !ingressStopped && !(window as unknown as RelayWindowLike)._notification_account_left)) return 'route_ready'
       if (historyUnsettled() || scrollBackPending || popStateScrollPending || historyUpdatePending || pendingHistory.hasPending() || stopPending || editorChangePending || launchQueryKept) return 'route_hist'
       const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
-      return !items.some(item => item.composing || (kind !== 'pair' && item.editing)) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
+      return !items.some(item => item.composing || (!kind && item.editing)) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
     }
     const createSwipeCueView = (wrap: HTMLDivElement, back: HTMLSpanElement, fwd: HTMLSpanElement): SwipeCueView => {
       let active: HTMLSpanElement | null = null, fade: Animation | null = null
