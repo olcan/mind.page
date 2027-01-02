@@ -4944,6 +4944,444 @@ test('items deleted from outside disappear in sibling tabs and stay gone after t
   }
 })
 
+test('a removal arriving during a held save of the same item is deferred and removes the item once the save settles', async ({ page }) => {
+  // witness for deferred removal reconciliation end-to-end in the Body layout: page A saves an
+  // edit on an item and its save is held open on Write/channel (history append after updateDoc
+  // commits, reusing the store_propagation.spec.ts parseHistoryItemMatch + personal.spec.ts
+  // Write/channel route-fallback hold pattern). while held (saving=true, saveTask active), the
+  // same item is deleted from outside using the two-step tool transaction shape of the 3 December
+  // row. page A observes the removal on its Listen stream and completes the apply_changes snapshot
+  // while keeping the item on screen, then after release reconciles via getDocFromServer and
+  // removes the item without a reload, without reconcile retry errors or unhandled errors, and
+  // without coming back after a later remote change of another item or a reload.
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const secret = secretFor(ALICE, PHRASE)
+  const createdIds: string[] = []
+  const writeOutsideItem = async (text: string, time = Date.now()) => {
+    const ref = firestore().collection('items').doc()
+    const cipher = await encryptWithSecret(JSON.stringify({ user: ALICE.uid, time, text, attr: null }), secret)
+    await ref.set({ user: ALICE.uid, time, hidden: false, text: null, attr: null, cipher })
+    createdIds.push(ref.id)
+    return ref.id
+  }
+  const updateOutsideItem = async (itemId: string, text: string, time = Date.now()) => {
+    const cipher = await encryptWithSecret(JSON.stringify({ user: ALICE.uid, time, text, attr: null }), secret)
+    await firestore().collection('items').doc(itemId).set({
+      user: ALICE.uid,
+      time,
+      hidden: false,
+      text: null,
+      attr: null,
+      cipher,
+    })
+  }
+  // tool's transaction delete shape (same as the 3 December row above)
+  const deleteOutsideToolShape = async (itemId: string) => {
+    const db = firestore()
+    const itemRef = db.collection('items').doc(itemId)
+    return db.runTransaction(async tx => {
+      const snap = await tx.get(itemRef)
+      if (!snap.exists) return false
+      tx.delete(itemRef)
+      return true
+    })
+  }
+  const parseHistoryItemMatch = (body: string, itemId: string): boolean => {
+    const params = new URLSearchParams(body)
+    for (const [k, v] of params.entries()) {
+      if (!/^req\d+___data__$/.test(k)) continue
+      try {
+        const parsed = JSON.parse(v)
+        if (
+          Array.isArray(parsed?.writes) &&
+          parsed.writes.some(
+            (w: any) =>
+              /\/documents\/history\//.test(String(w?.update?.name ?? '')) &&
+              w?.update?.fields?.item?.stringValue === itemId
+          )
+        ) {
+          return true
+        }
+      } catch {}
+    }
+    return false
+  }
+
+  const TARGET_LABEL = '#e2e_defer_del_target'
+  const KEEP_LABEL = '#e2e_defer_del_keep'
+  const OTHER_LABEL = '#e2e_defer_del_other'
+  const EDITED_TEXT = `${TARGET_LABEL} edited during held save`
+  const OTHER_AFTER_TEXT = `${OTHER_LABEL} remote follow-up after`
+
+  const p = await page.context().newPage()
+  const reconcileErrors: string[] = []
+  const permErrors: string[] = []
+  const pageErrors: string[] = []
+  const listenDocAddTargets: string[] = []
+  let targetId = ''
+  let keepId = ''
+  let otherId = ''
+  let historyHeld = false
+  let releaseHistory = () => {}
+  const historyGate = new Promise<void>(resolve => {
+    releaseHistory = resolve
+  })
+  const holdHistoryRoute = async (route: Route) => {
+    const req = route.request()
+    if (req.method() == 'POST' && targetId) {
+      const body = req.postData() ?? ''
+      if (parseHistoryItemMatch(body, targetId)) {
+        historyHeld = true
+        await historyGate
+      }
+    }
+    await route.fallback()
+  }
+  const onConsole = (m: ConsoleMessage) => {
+    const text = m.text()
+    if (text.includes('could not reconcile deferred remote change')) reconcileErrors.push(text)
+    if (isPermissionError(text)) permErrors.push(text)
+  }
+  const onPageError = (e: Error) => {
+    pageErrors.push(e.message || String(e))
+  }
+  const onRequest = (req: Request) => {
+    if (req.method() != 'POST' || !/Firestore\/Listen\/channel/.test(req.url()) || !targetId) return
+    let body = req.postData() ?? ''
+    try {
+      body = decodeURIComponent(body)
+    } catch {}
+    if (body.includes('"addTarget"') && body.includes(`documents/items/${targetId}`)) {
+      listenDocAddTargets.push(body.slice(0, 240))
+    }
+  }
+  p.on('console', onConsole)
+  p.on('pageerror', onPageError)
+  p.on('request', onRequest)
+
+  let cleanupRefusals = 0
+  try {
+    await p.addInitScript(() => {
+      const timer = setInterval(() => {
+        const fb = (window as any).firebase
+        if (!fb?.onLog || !fb?.firestore?.setLogLevel) return
+        clearInterval(timer)
+        const sdk: string[] = ((window as any).__sdk_logs = [])
+        fb.firestore.setLogLevel('debug')
+        fb.onLog((e: { message: string }) => sdk.push(e.message), { level: 'debug' })
+      }, 1)
+    })
+    await isolateEmulatorWebChannelPosts(p)
+    await withSecret(p)
+    await p.evaluate(() => localStorage.removeItem('mindpage_scroller'))
+    await loadUser(p, ALICE)
+    await waitForApp(p)
+    await expect
+      .poll(
+        () =>
+          p.evaluate(
+            () =>
+              window._server_confirmed &&
+              window._server_current &&
+              (window as any).__hiddenAuthoritative &&
+              (window.__items as any[]).every(i => !!i.savedId && !i.saving && !i.saveTask)
+          ),
+        { message: 'page A ready and settled in Body layout', timeout: 30_000 }
+      )
+      .toBe(true)
+    expect(
+      await p.evaluate(() => ({
+        mode: (window as any)._scroller_mode,
+        scrollerAttr: document.documentElement.dataset.scroller ?? null,
+      })),
+      'page A runs in the old Body layout'
+    ).toEqual({ mode: 'body', scrollerAttr: null })
+
+    const now = Date.now()
+    otherId = await writeOutsideItem(`${OTHER_LABEL} remote follow-up before`, now + 10)
+    keepId = await writeOutsideItem(`${KEEP_LABEL} untouched neighbor`, now + 20)
+    targetId = await writeOutsideItem(`${TARGET_LABEL} original body`, now + 30)
+
+    await expect
+      .poll(
+        () =>
+          p.evaluate(
+            labels =>
+              labels.every(l => window._exists(l)) &&
+              window._server_confirmed &&
+              window._server_current &&
+              (window as any).__hiddenAuthoritative,
+            [TARGET_LABEL, KEEP_LABEL, OTHER_LABEL]
+          ),
+        { message: 'page A holds target, keep, and other items', timeout: 30_000 }
+      )
+      .toBe(true)
+
+    const targetLocalId = await p.evaluate(id => {
+      const raw = (window.__items as any[]).find(i => i.savedId === id)
+      return raw ? String(raw.id) : null
+    }, targetId)
+    expect(targetLocalId, 'target item has a local id on page A').toBeTruthy()
+
+    // reveal the list if the newly added items are folded under the session toggle
+    const targetBox = p.locator(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${targetLocalId}"]`)
+    if ((await targetBox.count()) === 0) {
+      const showToggle = p.locator('.toggle.show').first()
+      await expect(showToggle, 'session fold toggle is visible when target is folded').toBeVisible({ timeout: 15_000 })
+      await showToggle.click()
+    }
+    await expect(targetBox, 'target item is visible on page A').toBeVisible({ timeout: 15_000 })
+
+    const readOtherItems = () =>
+      p.evaluate(id => {
+        return (window.__items as any[])
+          .filter(i => i.savedId !== id)
+          .map(i => ({
+            savedId: String(i.savedId ?? ''),
+            text: String(i.text ?? ''),
+            savedText: String(i.savedText ?? ''),
+            time: Number(i.time ?? 0),
+            savedTime: Number(i.savedTime ?? 0),
+          }))
+          .sort((a, b) => a.savedId.localeCompare(b.savedId))
+      }, targetId)
+    const othersBefore = await readOtherItems()
+    expect(othersBefore.some(i => i.savedId === keepId), 'keep item captured in baseline').toBe(true)
+    expect(othersBefore.some(i => i.savedId === otherId), 'other item captured in baseline').toBe(true)
+
+    // hold saveItem's history write on Write/channel (runs ahead of isolateEmulatorWebChannelPosts
+    // and passes through via route.fallback() once released)
+    await p.route('**/Write/channel**', holdHistoryRoute)
+
+    // edit the target item on page A with real contacts and close its editor to trigger saveItem
+    await targetBox.locator(`#item-${targetLocalId}`).click()
+    const ta = p.locator(`#textarea-${targetLocalId}`)
+    await expect(ta, 'target editor textarea opened').toBeVisible({ timeout: 10_000 })
+    await expect(ta, 'target editor textarea focused').toBeFocused({ timeout: 10_000 })
+    await ta.fill(EDITED_TEXT)
+    await p.keyboard.press('Shift+Enter')
+
+    // wait until updateDoc has committed and saveItem is held inside its history append, with
+    // saving=true and saveTask active (hasLocalIntent === true) and updateDoc's snapshot settled
+    await expect
+      .poll(
+        async () => {
+          const state = await p.evaluate(id => {
+            const raw = (window.__items as any[]).find(i => i.savedId === id)
+            const auth = (window as any).__hiddenAuthorityState?.()
+            return {
+              saving: !!raw?.saving,
+              hasSaveTask: !!raw?.saveTask,
+              editing: !!raw?.editing,
+              text: raw?.text ?? null,
+              savedText: raw?.savedText ?? null,
+              serverCurrent: !!window._server_current,
+              snapSettled: !!auth && auth.lastCompletedSnapshotN === auth.latestDecision?.receiptN,
+            }
+          }, targetId)
+          return { historyHeld, ...state }
+        },
+        { message: 'saveItem held open on history write with updateDoc settled', timeout: 30_000 }
+      )
+      .toEqual({
+        historyHeld: true,
+        saving: true,
+        hasSaveTask: true,
+        editing: false,
+        text: EDITED_TEXT,
+        savedText: EDITED_TEXT,
+        serverCurrent: true,
+        snapSettled: true,
+      })
+
+    const snapBeforeDelete = await p.evaluate(() => (window as any).__hiddenAuthorityState().lastCompletedSnapshotN as number)
+    const sdkMark = await p.evaluate(() => ((window as any).__sdk_logs as string[] | undefined)?.length ?? 0)
+    expect(listenDocAddTargets, 'no single-doc Listen read for target before outside deletion').toEqual([])
+
+    // delete the same item from outside while page A's save is still held open
+    expect(await deleteOutsideToolShape(targetId), 'outside transaction deleted target item').toBe(true)
+    expect((await firestore().collection('items').doc(targetId).get()).exists, 'target absent in emulator').toBe(false)
+
+    // PROVE the removal reached page A during the held save and was set aside:
+    // 1. Watch / SyncEngine resolved the outside deletion for items/<targetId> (limbo resolved,
+    //    or direct documentDelete/documentRemove frame — matching both current rules and old rules
+    //    where limbo resolves via PERMISSION_DENIED without a documentDelete frame)
+    // 2. page A's items onSnapshot received and finished an apply_changes snapshot (batch.landed)
+    // 3. while saving & saveTask are still held, the item stays in page A's list and DOM
+    await expect
+      .poll(
+        () =>
+          p.evaluate(
+            ({ id, mark, prevSnap }) => {
+              const sdk: string[] = (window as any).__sdk_logs ?? []
+              const after = sdk.slice(mark)
+              const sawWatchRemove = after.some(
+                m =>
+                  m.includes(`Document no longer in limbo: items/${id}`) ||
+                  (/document(Delete|Remove)/.test(m) && m.includes(`/documents/items/${id}`))
+              )
+              const auth = (window as any).__hiddenAuthorityState?.()
+              const latest = auth?.latestDecision ?? null
+              const appliedChangeSnap =
+                !!auth &&
+                !!latest &&
+                latest.action === 'apply_changes' &&
+                latest.receiptN > prevSnap &&
+                auth.lastCompletedSnapshotN >= latest.receiptN
+              const raw = (window.__items as any[]).find(i => i.savedId === id)
+              return {
+                sawWatchRemove,
+                appliedChangeSnap,
+                stillHeldSaving: !!raw?.saving && !!raw?.saveTask,
+                stillInItems: !!raw,
+              }
+            },
+            { id: targetId, mark: sdkMark, prevSnap: snapBeforeDelete }
+          ),
+        { message: 'removal reached page A during held save and was set aside', timeout: 15_000 }
+      )
+      .toEqual({
+        sawWatchRemove: true,
+        appliedChangeSnap: true,
+        stillHeldSaving: true,
+        stillInItems: true,
+      })
+
+    expect(await p.evaluate(l => window._exists(l), TARGET_LABEL), 'target still exists in page A while save held').toBe(true)
+    expect(await p.locator(`#super-container-${targetLocalId}`).count(), 'target still in DOM while save held').toBe(1)
+
+    const listenReadsAtRelease = listenDocAddTargets.length
+
+    // release the held save; saveItem's finally schedules reconcileDeferred -> getDocFromServer
+    releaseHistory()
+    await p.unroute('**/Write/channel**', holdHistoryRoute)
+
+    // assert the item leaves page A without a reload and without reconcile retry errors
+    await expect
+      .poll(
+        async () => ({
+          exists: await p.evaluate(l => window._exists(l), TARGET_LABEL),
+          inRawItems: await p.evaluate(id => (window.__items as any[]).some(i => i.savedId === id), targetId),
+          inDom: await p.locator(`#super-container-${targetLocalId}`).count(),
+          reconcileErrors: reconcileErrors.length,
+          firstReconcileError: reconcileErrors[0] ?? null,
+        }),
+        {
+          message: 'target item leaves page A without reload and with no reconcile retry error after save release',
+          timeout: 15_000,
+        }
+      )
+      .toEqual({
+        exists: false,
+        inRawItems: false,
+        inDom: 0,
+        reconcileErrors: 0,
+        firstReconcileError: null,
+      })
+
+    // second half of the deferral proof: reconcileDeferredRemoteChange is the only caller of
+    // getDocFromServer on an existing items/<id>, so a post-release addTarget proves the deferral
+    // marker was set during the held save and settled by reconciliation
+    expect(
+      listenDocAddTargets.length - listenReadsAtRelease,
+      'exactly one post-release reconcile getDocFromServer read for deferred removal'
+    ).toBe(1)
+    expect(reconcileErrors, 'no could not reconcile deferred remote change console lines').toEqual([])
+    expect(pageErrors, 'no unhandled errors on page A').toEqual([])
+    expect(permErrors, 'no PERMISSION_DENIED errors on page A').toEqual([])
+    expect(await readOtherItems(), 'no other item changed after deferred removal settled').toEqual(othersBefore)
+
+    // one further remote change of another item: target must not come back and untouched items stay equal
+    await updateOutsideItem(otherId, OTHER_AFTER_TEXT)
+    await expect
+      .poll(() => p.evaluate(l => window._item(l, true)?.text ?? null, OTHER_LABEL), {
+        message: 'page A received subsequent remote change of another item',
+        timeout: 15_000,
+      })
+      .toBe(OTHER_AFTER_TEXT)
+    await expect.poll(() => p.evaluate(() => window._server_current), { timeout: 15_000 }).toBe(true)
+    expect(await p.evaluate(l => window._exists(l), TARGET_LABEL), 'target stays gone after remote change of another item').toBe(false)
+    expect(await p.evaluate(id => (window.__items as any[]).some(i => i.savedId === id), targetId), 'target absent from __items').toBe(false)
+    expect(await p.locator(`#super-container-${targetLocalId}`).count(), 'target absent from DOM').toBe(0)
+    expect(
+      (await readOtherItems()).filter(i => i.savedId !== otherId),
+      'untouched items unchanged after remote change of another item'
+    ).toEqual(othersBefore.filter(i => i.savedId !== otherId))
+    expect(reconcileErrors, 'still no reconcile retry errors after remote change').toEqual([])
+    expect(pageErrors, 'still no unhandled errors after remote change').toEqual([])
+    expect(permErrors, 'still no PERMISSION_DENIED errors after remote change').toEqual([])
+
+    // after a reload: still in Body layout, target still gone, other items intact
+    await p.reload()
+    await waitForApp(p)
+    await expect
+      .poll(
+        () =>
+          p.evaluate(
+            () => window._server_confirmed && window._server_current && (window as any).__hiddenAuthoritative
+          ),
+        { message: 'page A settled after reload', timeout: 30_000 }
+      )
+      .toBe(true)
+    expect(
+      await p.evaluate(() => ({
+        mode: (window as any)._scroller_mode,
+        scrollerAttr: document.documentElement.dataset.scroller ?? null,
+      })),
+      'page A stays in the old Body layout after reload'
+    ).toEqual({ mode: 'body', scrollerAttr: null })
+    expect(await p.evaluate(l => window._exists(l), TARGET_LABEL), 'target stays gone after reload').toBe(false)
+    expect(await p.evaluate(id => (window.__items as any[]).some(i => i.savedId === id), targetId), 'target absent from __items after reload').toBe(false)
+    expect(await p.evaluate(l => window._item(l, true)?.text ?? null, OTHER_LABEL), 'other item keeps remote update after reload').toBe(OTHER_AFTER_TEXT)
+    // transient in-tab time bumps from create/remote-add reset to savedTime on reload, so compare
+    // persisted fields and verify time === savedTime on untouched items after reload
+    const persistedOf = (rows: typeof othersBefore) =>
+      rows
+        .filter(i => i.savedId !== otherId)
+        .map(({ savedId, text, savedText, savedTime }) => ({ savedId, text, savedText, savedTime }))
+    const othersAfterReload = await readOtherItems()
+    expect(persistedOf(othersAfterReload), 'untouched items unchanged after reload').toEqual(persistedOf(othersBefore))
+    expect(
+      othersAfterReload.filter(i => i.savedId !== otherId).every(i => i.time === i.savedTime),
+      'untouched items reloaded with time === savedTime'
+    ).toBe(true)
+    expect(reconcileErrors, 'no reconcile retry errors after reload').toEqual([])
+    expect(pageErrors, 'no unhandled errors after reload').toEqual([])
+    expect(permErrors, 'no PERMISSION_DENIED errors after reload').toEqual([])
+
+    // clean up surviving test fixtures through page A before server-side sweep
+    for (const label of [KEEP_LABEL, OTHER_LABEL]) {
+      expect(await p.evaluate(l => window._item(l, true)?.delete(false) ?? false, label), `delete ${label} in page`).toBe(true)
+    }
+    await expect
+      .poll(
+        async () =>
+          (await Promise.all([keepId, otherId].map(id => firestore().collection('items').doc(id).get()))).filter(
+            d => d.exists
+          ).length,
+        { message: 'fixture items deleted on server', timeout: 30_000 }
+      )
+      .toBe(0)
+  } finally {
+    releaseHistory()
+    await p.unroute('**/Write/channel**', holdHistoryRoute).catch(() => {})
+    p.off('console', onConsole)
+    p.off('pageerror', onPageError)
+    p.off('request', onRequest)
+    if (!p.isClosed()) await p.close().catch(() => {})
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => {
+          cleanupRefusals++
+        })
+    }
+  }
+  expect(cleanupRefusals, 'unconditional server cleanup of all created fixture ids succeeded').toBe(0)
+})
+
 test('signed-in global_store wake: startup child stays parked before initialized and saves on retry; post-init child persists on savedId while its 1 s timer stays held', async ({ page }) => {
   await withSecret(page)
   await loadUser(page, ALICE)
